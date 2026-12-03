@@ -1,4 +1,4 @@
-"""Grouped W4 permutation: block histograms, stable offsets, token gather."""
+"""Grouped W4 permutation with expert-aligned rows."""
 
 import torch
 import triton
@@ -32,8 +32,8 @@ def _histogram(
     tl.store(partial + group * E + e, counts, mask=e < E)
     tl.store(inverse + r, -1, mask=r < R)
     for block in tl.static_range(INIT_BLOCKS):
-        pos = r + block * NB * B
-        tl.store(indices + pos, -1, mask=pos < BOUND)
+        row = r + block * NB * B
+        tl.store(indices + row, -1, mask=row < BOUND)
 
 
 @triton.jit
@@ -119,14 +119,18 @@ def permute64(a, scale, ids, mapping, experts, out, alignment=64):
     assert a.is_contiguous() and ids.is_contiguous() and mapping.is_contiguous()
     assert scale.is_contiguous() and scale.shape[1] == 1 and a.dtype == torch.int8
     routes = ids.numel()
-    groups = triton.cdiv(routes, 1024)
     bound = padded_route_rows(ids.shape[0], ids.shape[1], experts, alignment)
     assert out.shape == (bound, a.shape[1])
-    partial = torch.empty((groups, experts), device=a.device, dtype=torch.int32)
-    prefix = torch.empty_like(partial)
+
     indices = torch.empty((bound,), device=a.device, dtype=torch.int32)
     inverse = torch.empty_like(ids)
     scales = torch.empty((bound, 1), device=a.device, dtype=torch.float32)
+    if routes == 0:
+        return out, scales, indices, inverse, alignment
+
+    groups = triton.cdiv(routes, 1024)
+    partial = torch.empty((groups, experts), device=a.device, dtype=torch.int32)
+    prefix = torch.empty_like(partial)
     _histogram[(groups,)](
         ids,
         mapping,
@@ -176,4 +180,4 @@ def permute64(a, scale, ids, mapping, experts, out, alignment=64):
         triton.next_power_of_2(a.shape[1]),
         num_warps=4,
     )
-    return out, scales, indices, inverse, 64
+    return out, scales, indices, inverse, alignment
