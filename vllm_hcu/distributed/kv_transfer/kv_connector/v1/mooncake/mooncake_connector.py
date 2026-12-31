@@ -13,6 +13,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -1478,6 +1479,13 @@ class MooncakeConnectorScheduler:
 class MooncakeConnectorWorker:
     """Implementation of Worker side methods"""
 
+    _step5_kvserve = None
+
+    def _step5_pd_version(self) -> int:
+        if self._step5_kvserve is not None:
+            return self._step5_kvserve.version
+        return 1 if getattr(self, "_step5_state", None) else 0
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1884,7 +1892,7 @@ class MooncakeConnectorWorker:
         # speculate must the depths match.
         local_mtp_tokens = getattr(self.vllm_config.speculative_config,
                                    "num_speculative_tokens", 0) or 0
-        if (meta.step5_pd_version != (1 if step5_state else 0)
+        if (meta.step5_pd_version != self._step5_pd_version()
                 or (step5_state and meta.step5_mtp_tokens and local_mtp_tokens
                     and meta.step5_mtp_tokens != local_mtp_tokens)):
             await reject_metadata("Step5 P/D requires matching protocol versions and MTP steps.")
@@ -2056,6 +2064,8 @@ class MooncakeConnectorWorker:
                         "Request %s expired before sending on P side.", d_req_id
                     )
 
+            kvserve_jobs = []
+            plan_start = time.perf_counter()
             (
                 src_ptrs,
                 dst_ptrs,
@@ -2068,6 +2078,7 @@ class MooncakeConnectorWorker:
                 meta,
                 local_regions,
                 remote_regions,
+                kvserve_jobs=kvserve_jobs,
             )
             err_req_set = set(err_reqs)
             if step5_state:
@@ -2080,13 +2091,14 @@ class MooncakeConnectorWorker:
                     err_req_set = set(err_reqs)
                     err_msg = "Step5 P/D prompt token count mismatch."
                     src_ptrs, dst_ptrs, lengths = [], [], []
+                    kvserve_jobs.clear()
             ok_ready_reqs = [
                 (d_req_id, send_meta)
                 for d_req_id, send_meta in ready_reqs
                 if d_req_id not in err_req_set
             ]
 
-            if src_ptrs:
+            if src_ptrs or kvserve_jobs:
                 for _, send_meta in ok_ready_reqs:
                     if not send_meta.ttft_send_start_logged:
                         log_ttft_event(
@@ -2096,9 +2108,26 @@ class MooncakeConnectorWorker:
                         )
                         send_meta.ttft_send_start_logged = True
                 remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+                send = self._send_blocks
+                if kvserve_jobs:
+                    send = partial(self._step5_kvserve.send, self, kvserve_jobs)
+                    if os.getenv("STEP5_KVSERVE_METRICS") == "1":
+                        send = partial(send, remote_tp=meta.remote_tp_rank,
+                                       ids_for_stats=[m.transfer_id for _, m in ok_ready_reqs])
+                        if os.getenv("STEP5_KVSERVE_DETAIL") == "1":
+                            send = partial(send, planned_at=plan_start, queued_at=time.perf_counter())
+                elif os.getenv("STEP5_KVSERVE_METRICS") == "1" and (
+                    self._step5_kvserve is None or self._step5_kvserve.compare
+                ):
+                    from .step5_kvserve import measured_raw_send
+                    send = partial(measured_raw_send, send,
+                                   [m.transfer_id for _, m in ok_ready_reqs], meta.remote_tp_rank,
+                                   planned_at=plan_start, queued_at=time.perf_counter(),
+                                   arm=self._step5_kvserve.mode(ok_ready_reqs[0][1].transfer_id)
+                                   if self._step5_kvserve is not None else None)
                 ret_value = await self.sender_loop.run_in_executor(
                     self._sender_executor,
-                    self._send_blocks,
+                    send,
                     remote_session,
                     src_ptrs,
                     dst_ptrs,
@@ -2203,7 +2232,9 @@ class MooncakeConnectorWorker:
         agent_meta: MooncakeXferMetadata,
         local_regions: list[TransferRegion],
         remote_regions: list[TransferRegion],
-    ) -> tuple[list[int], list[int], list[int], list[ReqId], str | None]:
+        *,
+        kvserve_jobs: list | None = None,
+    ) -> tuple[list[int], list[int], list[int], list[ReqId], str | None, list]:
         src_ptrs = []
         dst_ptrs = []
         lengths = []
@@ -2220,6 +2251,13 @@ class MooncakeConnectorWorker:
         # Step5 summary regions are TP-invariant copies, not TP-sharded slices.
         replicated_regions = self._step5_replicated_regions()
         remote_session = f"{agent_meta.remote_hostname}:{agent_meta.remote_port}"
+        codec = self._step5_kvserve
+        if codec is not None and codec.compare:
+            modes = {codec.mode(m.transfer_id) for _, m in ready_reqs}
+            if len(modes) != 1:
+                raise ValueError("Do not mix benchmark formats within a transfer")
+            if modes <= {"raw", "vector"}:
+                codec = None
         for d_req_id, send_meta in ready_reqs:
             _, remote_block_ids_per_group = agent_meta.req_blocks[d_req_id]
 
@@ -2399,6 +2437,17 @@ class MooncakeConnectorWorker:
                 assert dst_region_offset + transfer_len <= remote_region.kv_block_len, (
                     "Destination transfer region exceeds remote KV block size."
                 )
+                if codec is not None and local_region.layer_name in codec.caches:
+                    assert kvserve_jobs is not None
+                    try:
+                        kvserve_jobs.append(codec.plan(
+                            local_region.layer_name, local_block_ids, remote_block_ids,
+                            remote_region, src_region_offset, dst_region_offset, transfer_len,
+                        ))
+                    except ValueError as exc:
+                        kvserve_jobs.clear()
+                        return [], [], [], [req for req, _ in ready_reqs], str(exc), []
+                    continue
                 if xferdbg and any(
                     part in local_region.layer_name for part in _XFERDBG_WANT
                 ):
@@ -2750,6 +2799,11 @@ class MooncakeConnectorWorker:
         batch_count = 0
         limit = self._MAX_SEND_DESCS
         ret_value = 0
+        path = "direct"
+        vector = os.environ.get("VLLM_STEP5_VECTOR_GATHER") == "1"
+        if gather_jobs and self._step5_kvserve is not None and self._step5_kvserve.compare:
+            from .step5_kvserve import vector_gather_enabled
+            vector = vector_gather_enabled()
         if gather_jobs is None:
             for offset in range(0, total_descs, limit):
                 batch_count += 1
@@ -2763,7 +2817,8 @@ class MooncakeConnectorWorker:
                 transfer_s += time.perf_counter() - t0
                 if ret_value != 0:
                     break
-        elif os.environ.get("VLLM_STEP5_VECTOR_GATHER") == "1":
+        elif vector:
+            path = "vector"
             (
                 ret_value,
                 gather_s,
@@ -2781,6 +2836,7 @@ class MooncakeConnectorWorker:
             )
         else:
             # NHD pages keep a single head's rows strided, so each gathered
+            path = "scalar"
             # descriptor is copied into a registered scratch buffer first. The
             # scratch bounds one batch; larger requests take several batches.
             scratch = getattr(self, "_nhd_scratch", None)
@@ -2835,6 +2891,9 @@ class MooncakeConnectorWorker:
                 )
                 transfer_s += time.perf_counter() - t0
         duration = time.perf_counter() - start_time
+        if ret_value == 0 and os.getenv("STEP5_KVSERVE_METRICS") == "1":
+            from .step5_kvserve import record_write
+            record_write(total_bytes, transfer_s, gather_s, sync_s, path, gather_count)
         if timing_enabled:
             logger.warning(
                 "XFER_TIMING descs=%d gather_descs=%d batches=%d bytes=%d "
@@ -2892,6 +2951,22 @@ class MooncakeConnectorWorker:
             step5_pd.validate_config(self.vllm_config)
             self._step5_state = step5_pd.Step5StateTransfer(self, kv_caches)
             kv_caches = {**kv_caches, **self._step5_state.views}
+
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
+        profile = transfer and transfer.kv_connector_extra_config.get("kvserve_profile")
+        if profile not in (None, "raw", "disabled"):
+            if not step5_pd.enabled(self.vllm_config):
+                raise ValueError("Step5 KVServe requires step5_pd=true")
+            if profile == "step5-release-v4":
+                from .step5_release_pd import ReleaseTransfer as Step5KVServe
+            else:
+                from .step5_kvserve import Step5KVServe
+
+            self._step5_kvserve = Step5KVServe(self, self._step5_state, profile)
+            if self.is_kv_producer:
+                wire = self._step5_kvserve.wire
+                kv_data_ptrs.append(wire.data_ptr())
+                kv_data_lens.append(wire.numel())
 
         registration_views = [
             (source_name, region_name, view)
@@ -3193,7 +3268,23 @@ class MooncakeConnectorWorker:
                     entry["groups"], entry["tokens"], entry["tails"],
                 )
                 if any(groups):
+                    if self._step5_kvserve is not None:
+                        begin_restore = time.perf_counter()
+                        detail = self._step5_kvserve.restore(self, groups, entry["transfer_id"])
+                        end_restore = time.perf_counter()
                     step5_state.restore(groups, tokens, tails)
+                    if self._step5_kvserve is not None and os.getenv("STEP5_KVSERVE_METRICS") == "1":
+                        if detail:
+                            detail.update(restore_start=begin_restore, restore_end=end_restore,
+                                          state_submitted=time.perf_counter())
+                        from .step5_kvserve import emit
+                        emit(phase="restore", ids=[entry["transfer_id"]], tp=self.tp_rank,
+                             tokens=tokens, restore_ms=(end_restore - begin_restore) * 1000,
+                             **(detail or {}))
+                if self._step5_kvserve is not None:
+                    log_ttft_event(
+                        "d_kv_ready", transfer_id=entry["transfer_id"], req_id=req_id,
+                    )
 
         if finished_sending_reqs or finished_recving_reqs:
             logger.debug(
@@ -3235,7 +3326,7 @@ class MooncakeConnectorWorker:
             registered_layer_indices=self.registered_layer_indices,
             registered_group_indices=self.registered_group_indices,
             num_blocks_per_layer=self.num_blocks_per_layer,
-            step5_pd_version=1 if getattr(self, "_step5_state", None) else 0,
+            step5_pd_version=self._step5_pd_version(),
             step5_mtp_tokens=(getattr(self.vllm_config.speculative_config,
                                       "num_speculative_tokens", 0) or 0)
             if getattr(self, "_step5_state", None) else 0,
@@ -3328,15 +3419,18 @@ class MooncakeConnectorWorker:
                     )
                     return
                 entry["tails"].update(tails or {})
+                if self._step5_kvserve is not None:
+                    entry["transfer_id"] = pull_meta.transfer_id
             # No race because we are in async loop.
             pull_meta.pull_tasks_count -= 1
             if pull_meta.pull_tasks_count == 0:
                 self.finished_recving_reqs.add(pull_meta.d_req_id)
-                log_ttft_event(
-                    "d_kv_ready",
-                    transfer_id=pull_meta.transfer_id,
-                    req_id=pull_meta.d_req_id,
-                )
+                if self._step5_kvserve is None:
+                    log_ttft_event(
+                        "d_kv_ready",
+                        transfer_id=pull_meta.transfer_id,
+                        req_id=pull_meta.d_req_id,
+                    )
 
         if ok_reqs:
             logger.debug("pulling kv_caches for %s finished", ok_reqs)

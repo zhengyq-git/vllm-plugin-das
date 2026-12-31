@@ -113,6 +113,9 @@ def test_target_metadata_schema_and_round_trip(mooncake):
         "registered_layer_indices",
         "registered_group_indices",
         "num_blocks_per_layer",
+        "step5_pd_version",
+        "step5_mtp_tokens",
+        "step5_prompt_tokens",
     )
     metadata = _metadata(
         mooncake,
@@ -597,7 +600,7 @@ def test_random_block_transfer_uses_stride_and_payload(mooncake):
         mooncake,
         req_blocks={"d": ("x", [[1, 2, 0]])},
     )
-    src, dst, lengths, errors, message = asyncio.run(
+    src, dst, lengths, errors, message, _ = asyncio.run(
         worker._build_transfer_params(
             [("d", send_meta)], metadata, local_regions, remote_regions
         )
@@ -633,7 +636,7 @@ def test_transfer_planning_rejects_incompatible_block_tables(
     )
     metadata = _metadata(mooncake, req_blocks={"d": ("x", remote_blocks)})
 
-    src, dst, lengths, errors, error = asyncio.run(
+    src, dst, lengths, errors, error, _ = asyncio.run(
         worker._build_transfer_params([("d", send_meta)], metadata, local, remote)
     )
 
@@ -698,7 +701,7 @@ def test_transfer_planning_uses_only_uncached_suffix(mooncake):
     )
     metadata = _metadata(mooncake, req_blocks={"d": ("x", [[3, 4]])})
 
-    src, dst, lengths, errors, error = asyncio.run(
+    src, dst, lengths, errors, error, _ = asyncio.run(
         worker._build_transfer_params([("d", send_meta)], metadata, local, remote)
     )
 
@@ -769,7 +772,7 @@ def test_cutlass_asymmetric_tp_uses_hnd_head_slice_transfer_plan(
         remote_tp_size=remote_tp_size,
         req_blocks={"d": ("x", [[0]])},
     )
-    src, dst, lengths, errors, message = asyncio.run(
+    src, dst, lengths, errors, message, _ = asyncio.run(
         worker._build_transfer_params([("d", send_meta)], metadata, local, remote)
     )
     assert errors == [] and message is None
@@ -799,7 +802,7 @@ def test_contiguous_dense_blocks_can_coalesce(mooncake):
         mooncake,
         req_blocks={"d": ("x", [[5, 6, 7]])},
     )
-    src, dst, lengths, errors, message = asyncio.run(
+    src, dst, lengths, errors, message, _ = asyncio.run(
         worker._build_transfer_params([("d", send_meta)], metadata, local, remote)
     )
     assert (src, dst, lengths) == ([108], [240], [24])
@@ -1151,7 +1154,7 @@ def test_v028_allocated_pages_transfer_exact_bytes(
                 p_req_id="p", transfer_id="x", local_block_ids=[[2, 0]],
                 ready=asyncio.Event(),
             )
-            src, dst, lengths, errors, message = asyncio.run(
+            src, dst, lengths, errors, message, _ = asyncio.run(
                 producer._build_transfer_params(
                     [("d", send)], metadata, local_regions, remote_regions,
                 )
@@ -1238,7 +1241,7 @@ def test_transfer_rejects_block_ids_at_or_above_capacity(
     metadata = _metadata(mooncake, req_blocks={
         "d": ("x", [[block_id if side == "consumer" else 0]]),
     })
-    src, dst, lengths, errors, message = asyncio.run(worker._build_transfer_params(
+    src, dst, lengths, errors, message, _ = asyncio.run(worker._build_transfer_params(
         [("d", send)], metadata, local, remote,
     ))
     assert (src, dst, lengths) == ([], [], [])
@@ -1269,7 +1272,7 @@ def test_capacity_error_does_not_emit_partial_request_descriptors(mooncake):
         ready=asyncio.Event(),
     )
     metadata = _metadata(mooncake, req_blocks={"d": ("x", [[1]])})
-    src, dst, lengths, errors, message = asyncio.run(worker._build_transfer_params(
+    src, dst, lengths, errors, message, _ = asyncio.run(worker._build_transfer_params(
         [("d", send)], metadata, local, remote,
     ))
     assert (src, dst, lengths) == ([], [], [])
@@ -1437,7 +1440,7 @@ def test_mamba_state_pages_transfer_exact_bytes(mooncake, padded, wrapped, kerne
         p_req_id="p", transfer_id="x", local_block_ids=[[null, 2]],
         ready=asyncio.Event(),
     )
-    src, dst, lengths, errors, message = asyncio.run(
+    src, dst, lengths, errors, message, _ = asyncio.run(
         producer._build_transfer_params(
             [("d", send)], metadata, regions_of(producer), regions_of(consumer),
         )
